@@ -418,6 +418,63 @@ struct CacheLine {
     dirty: bool,
 }
 
+/// The bus of a 68020 or 68030, which moves one longword at a time, and the
+/// 68030's data cache: 16 lines of four longwords, each valid or not.
+///
+/// The read and write costs are what the memory takes for one longword
+/// beyond the bus cycle without wait states which the timing tables include.
+/// A read waits for it. A write goes on behind the next instructions and
+/// only holds the next bus access, see [`m68k::core::memory::DataStall`].
+///
+/// AmigaOS always sets the 68030's `CACRF_WriteAllocate`: an aligned
+/// longword which is written becomes valid in the cache.
+///
+/// Copperline's `accelprobe` measured this on an A4000 with a 25 MHz 68030,
+/// with 3,3 for its motherboard RAM: 18 clocks for a loop of `move.l
+/// (a0),d0`, `lea 16(a0),a0` and `dbra`, 12 for the same loop with a write
+/// and 120 for a `movem.l` of 11 registers to the stack and back.
+#[derive(Default)]
+struct LongwordBus {
+    /// Address of the line and its valid longwords; empty on a 68020.
+    lines: Vec<(u32, u8)>,
+    wait: f64,
+    /// The write which is still on the bus.
+    write: f64,
+}
+
+impl LongwordBus {
+    fn new(dcache_bytes: u32) -> Self {
+        Self {
+            lines: vec![(0, 0); dcache_bytes as usize / 16],
+            ..Self::default()
+        }
+    }
+
+    /// Looks a longword up, and makes it valid if `allocate`.
+    fn access(&mut self, addr: u32, allocate: bool) -> bool {
+        if self.lines.is_empty() {
+            return false;
+        }
+        let index = (addr >> 4) as usize % self.lines.len();
+        let (line, valid) = &mut self.lines[index];
+        let bit = 1 << (addr >> 2 & 3);
+        let same = *line == addr >> 4;
+        let hit = same && *valid & bit != 0;
+        if allocate && !hit {
+            *valid = if same { *valid | bit } else { bit };
+            *line = addr >> 4;
+        }
+        hit
+    }
+}
+
+/// The addresses of the longwords an access touches.
+fn longwords(addr: u32, len: u32) -> impl Iterator<Item = u32> {
+    let first = addr & !3;
+    let count = ((addr & 3) + len).div_ceil(4);
+    (0..count).map(move |i| first.wrapping_add(4 * i))
+}
+
 /// Selects which line of a set to replace.
 ///
 /// The 68040's "pseudo-random" algorithm counts the cache accesses, modulo 4
@@ -469,6 +526,8 @@ struct MemTimingModel {
     /// eviction burst per line -- so it is already the cost of writing
     /// a line, which is what makes it the right number for both.
     write_clocks: f64,
+    /// The 68020 and 68030, instead of `lines`.
+    longword: Option<LongwordBus>,
     /// Experimental: the order of a line fill, for the 68060.
     burst: Option<[f64; 3]>,
     line_wait: f64,
@@ -532,6 +591,7 @@ impl MemTimingModel {
             write_policy,
             read_line_clocks,
             write_clocks,
+            longword: None,
             burst: std::env::var("VOLAMOS_LINE_BURST").ok().and_then(|v| {
                 let v: Vec<f64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                 v.try_into().ok()
@@ -615,6 +675,18 @@ impl MemTimingModel {
     /// fill (plus the victim's writeback, if it was dirty).
     fn note_read(&mut self, addr: u32, len: u32) {
         self.reads += 1;
+        if let Some(bus) = &mut self.longword {
+            for longword in longwords(addr, len) {
+                if bus.access(longword, true) {
+                    self.hits += 1;
+                } else {
+                    self.fills += 1;
+                    bus.wait += bus.write + self.read_line_clocks;
+                    bus.write = 0.0;
+                }
+            }
+            return;
+        }
         let (sets, uncached) = (self.sets, self.lines.is_empty());
         let _ = sets;
         let mut lines = Vec::new();
@@ -641,6 +713,14 @@ impl MemTimingModel {
     /// bus cost to the eventual eviction in [`Self::fill`].
     fn note_write(&mut self, addr: u32, len: u32) {
         self.writes += 1;
+        if let Some(bus) = &mut self.longword {
+            for longword in longwords(addr, len) {
+                bus.access(longword, addr & 3 == 0 && len == 4);
+                bus.wait += bus.write;
+                bus.write = self.write_clocks;
+            }
+            return;
+        }
         match self.write_policy {
             WritePolicy::WriteThrough => self.owed += self.write_clocks,
             WritePolicy::CopyBack => {
@@ -666,6 +746,16 @@ impl MemTimingModel {
     /// Hands over the whole clocks accrued so far, keeping the
     /// fraction for the next call.
     fn take_line_stall(&mut self) -> (u32, u32, u32) {
+        if let Some(bus) = &mut self.longword {
+            if bus.wait == 0.0 && bus.write == 0.0 {
+                return (0, 0, 0);
+            }
+            let wait = bus.wait + self.owed;
+            self.owed = wait.fract();
+            let write = bus.write.round() as u32;
+            (bus.wait, bus.write) = (0.0, 0.0);
+            return (wait as u32, 0, write);
+        }
         if self.line_wait == 0.0 && self.line_busy == 0.0 {
             return (0, 0, 0);
         }
@@ -695,7 +785,7 @@ impl MemTimingModel {
     }
 
     fn take_whole_clocks(&mut self) -> u64 {
-        if self.burst.is_some() {
+        if self.burst.is_some() || self.longword.is_some() {
             return 0;
         }
         let whole = self.owed.floor();
@@ -708,6 +798,10 @@ impl MemTimingModel {
     /// cost of `CacheClearU` on a 68040 with a dirty cache, and the
     /// reason the RKRM quotes it as the expensive one.
     fn invalidate_all(&mut self) {
+        if let Some(bus) = &mut self.longword {
+            // Address 0 with no valid longword.
+            bus.lines.fill((0, 0));
+        }
         for index in 0..self.lines.len() {
             if self.lines[index].dirty {
                 self.evictions += 1;
@@ -1661,12 +1755,38 @@ impl FlatMemory {
 
     /// See [`m68k::AddressBus::last_fetch_was_cached`].
     pub(crate) fn icache_last_fetch_was_cached(&self) -> bool {
-        self.fetch_fill_clocks > 0.0 || self.icache_last_fetch_cached
+        self.fetch_lines_priced() || self.icache_last_fetch_cached
     }
 
     /// See [`m68k::AddressBus::instruction_fetches_were_cached`].
     pub(crate) fn icache_fetches_were_cached(&self) -> bool {
-        self.fetch_fill_clocks > 0.0 || self.icache_fetches_cached_since_begin
+        self.fetch_lines_priced() || self.icache_fetches_cached_since_begin
+    }
+
+    /// The fill cost of a whole line is all a fetch miss costs. A 68020 or
+    /// 68030 takes its longword cost on top of the tables' uncached case.
+    fn fetch_lines_priced(&self) -> bool {
+        self.fetch_fill_clocks > 0.0
+            && (self.mem_timing.as_ref()).is_none_or(|timing| timing.longword.is_none())
+    }
+
+    /// Installs the memory of a 68020 or 68030, see [`LongwordBus`]:
+    /// `dcache_bytes` of data cache, and what one longword costs beyond a bus
+    /// cycle without wait states. Instruction-cache misses pay for a read.
+    pub fn enable_longword_timing(&mut self, dcache_bytes: u32, costs: MemWaitCosts) {
+        let mut timing = MemTimingModel::new(
+            0,
+            1,
+            WritePolicy::WriteThrough,
+            costs.read_line_clocks,
+            costs.write_clocks,
+        );
+        timing.longword = Some(LongwordBus::new(dcache_bytes));
+        self.mem_timing = Some(Box::new(timing));
+        self.timed = true;
+        if self.icache.is_some() {
+            self.fetch_fill_clocks = costs.read_line_clocks;
+        }
     }
 }
 
@@ -2995,6 +3115,35 @@ mod tests {
             !mem.icache_last_fetch_was_cached(),
             "invalidate_icache must evict everything"
         );
+    }
+
+    #[test]
+    fn the_68030_caches_longwords_and_allocates_on_a_write() {
+        let mut bus = LongwordBus::new(256);
+        assert!(!bus.access(0x1000, true));
+        assert!(bus.access(0x1000, true));
+        assert!(!bus.access(0x1004, true), "a longword, not the line");
+        assert!(bus.access(0x1000, true));
+        assert!(!bus.access(0x1100, true), "the same line of the cache");
+        assert!(!bus.access(0x1000, false));
+        assert!(!bus.access(0x1000, true), "a short write does not allocate");
+        assert_eq!(longwords(0x1002, 4).collect::<Vec<_>>(), [0x1000, 0x1004]);
+
+        let mut mem = FlatMemory::new(0x2000);
+        let costs = MemWaitCosts {
+            read_line_clocks: 3.0,
+            write_clocks: 4.0,
+        };
+        mem.enable_longword_timing(256, costs);
+        let timing = mem.mem_timing.as_mut().unwrap();
+        timing.note_write(0x100, 4);
+        assert_eq!(timing.take_line_stall(), (0, 0, 4));
+        timing.note_read(0x100, 4);
+        assert_eq!(timing.take_line_stall(), (0, 0, 0), "in the cache");
+        timing.note_write(0x100, 4);
+        timing.note_write(0x104, 4);
+        timing.note_read(0x200, 4);
+        assert_eq!(timing.take_line_stall(), (4 + 4 + 3, 0, 0));
     }
 
     #[test]

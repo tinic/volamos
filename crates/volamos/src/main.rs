@@ -2137,6 +2137,19 @@ fn enable_fetch_stall_for_cpu(
     cache: bool,
     mem_wait: Option<(f64, f64)>,
 ) {
+    if let Some((read_line_clocks, write_clocks)) = mem_wait
+        && matches!(
+            cpu_type,
+            CpuType::M68EC020 | CpuType::M68020 | CpuType::M68EC030 | CpuType::M68030
+        )
+    {
+        let costs = MemWaitCosts {
+            read_line_clocks,
+            write_clocks,
+        };
+        mem.enable_longword_timing(dcache_geometry_for_cpu(cpu_type).bytes, costs);
+        return;
+    }
     if !cache {
         return;
     }
