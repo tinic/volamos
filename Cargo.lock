@@ -475,6 +475,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "m68k"
 version = "0.18.4"
+source = "git+https://github.com/tinic/m68k-rs?branch=amiga-timing#b765657c049e5eabdc1df073fa060ac89b238f13"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",

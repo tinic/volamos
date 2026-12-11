@@ -2754,9 +2754,9 @@ mod tests {
                 WRITE_LONG,
                 &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1],
             ),
-            (CpuType::M68060, READ_WORD, &[0, 1]),
+            (CpuType::M68060, READ_WORD, &[0, 0, 0, 1]),
             (CpuType::M68060, READ_LONG, &[0, 1, 1, 1]),
-            (CpuType::M68060, WRITE_WORD, &[0, 2]),
+            (CpuType::M68060, WRITE_WORD, &[0, 0, 0, 2]),
             (CpuType::M68060, WRITE_LONG, &[0, 2, 2, 2]),
         ];
         for (cpu_type, opcode, extra) in expected {
@@ -3320,13 +3320,8 @@ mod tests {
 
     #[test]
     fn the_fetch_stall_hook_does_not_move_other_models() {
-        // The crate documents that 020/030/060 ignore the reported stall
-        // (they select a cached/uncached table case from residency
-        // themselves). Compared against a zero fill cost, not against no
-        // model at all: installing the 16-byte-line cache changes what
-        // those models see as resident, which is a separate effect from
-        // the stall value this checks is ignored.
-        for cpu in [CpuType::M68020, CpuType::M68030, CpuType::M68060] {
+        // The 68000 and 68010 have no instruction cache.
+        for cpu in [CpuType::M68000, CpuType::M68010] {
             assert_eq!(
                 nop_run_cycles(cpu, 64, Some(0.0)),
                 nop_run_cycles(cpu, 64, Some(10.0)),
