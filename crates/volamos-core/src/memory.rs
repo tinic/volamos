@@ -1032,6 +1032,11 @@ pub struct FlatMemory {
     /// fractional fill cost (32.6 on the A3640) isn't truncated away
     /// instruction by instruction.
     fetch_stall_frac: f64,
+    /// Address of the last instruction fetch.
+    fetch_last: u32,
+    /// As `fetch_fill_clocks`, for a line that a jump reached: see
+    /// [`FlatMemory::set_fetch_jump_fill`].
+    fetch_jump_clocks: f64,
     /// Whole clocks stalled by the fetches since the current
     /// instruction's [`Self::icache_begin_instruction_fetches`].
     fetch_stall_since_begin: u32,
@@ -1072,6 +1077,8 @@ impl FlatMemory {
             icache_fetches_cached_since_begin: true,
             fetch_fill_clocks: 0.0,
             fetch_stall_frac: 0.0,
+            fetch_last: 0,
+            fetch_jump_clocks: 0.0,
             fetch_stall_since_begin: 0,
         }
     }
@@ -1635,6 +1642,16 @@ impl FlatMemory {
     ) {
         self.icache = Some(IcacheModel::new(size_bytes, line_bytes, ways));
         self.fetch_fill_clocks = fill_clocks;
+        self.fetch_jump_clocks = fill_clocks;
+    }
+
+    /// What a fetch miss costs behind a change of flow. The fetch pipeline of
+    /// a 68060 runs on past a branch until the branch executes, so the bus is
+    /// busy with lines the program does not reach when the target misses.
+    /// Call it after [`Self::enable_fetch_stall`], which sets the same cost
+    /// for both.
+    pub fn set_fetch_jump_fill(&mut self, clocks: f64) {
+        self.fetch_jump_clocks = clocks;
     }
 
     /// Installs the modeled data cache and memory latency
@@ -1733,8 +1750,15 @@ impl FlatMemory {
         let hit = fills == 0;
         self.icache_last_fetch_cached = hit;
         self.icache_fetches_cached_since_begin &= hit;
+        let sequential = addr.wrapping_sub(self.fetch_last) < 16;
+        self.fetch_last = addr;
         if fills > 0 && self.fetch_fill_clocks > 0.0 {
-            let owed = self.fetch_stall_frac + f64::from(fills) * self.fetch_fill_clocks;
+            let clocks = if sequential {
+                self.fetch_fill_clocks
+            } else {
+                self.fetch_jump_clocks
+            };
+            let owed = self.fetch_stall_frac + f64::from(fills) * clocks;
             let whole = owed.floor();
             self.fetch_stall_frac = owed - whole;
             self.fetch_stall_since_begin =
@@ -2906,6 +2930,22 @@ mod tests {
         mem.icache_begin_instruction_fetches();
         mem.icache_note_instruction_fetch(14, 4); // bytes 14..18: two lines
         assert_eq!(mem.fetch_stall_cycles(), 20);
+    }
+
+    #[test]
+    fn a_fetch_miss_behind_a_jump_has_its_own_cost() {
+        let mut mem = FlatMemory::new(0x1000);
+        mem.enable_fetch_stall(64, 16, 1, 12.0);
+        mem.set_fetch_jump_fill(32.0);
+        let mut stall = |addr| {
+            mem.icache_begin_instruction_fetches();
+            mem.icache_note_instruction_fetch(addr, 2);
+            mem.fetch_stall_cycles()
+        };
+        assert_eq!(stall(0x10E), 32, "a jump into a cold line");
+        assert_eq!(stall(0x110), 12, "the next line in sequence");
+        assert_eq!(stall(0x148), 32, "a jump forward");
+        assert_eq!(stall(0x110), 0, "back to a line that is there");
     }
 
     #[test]

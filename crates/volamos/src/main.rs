@@ -2163,7 +2163,11 @@ fn enable_fetch_stall_for_cpu(
         mem.enable_fetch_stall(4096, 16, 4, read_line_clocks);
     }
     if cpu_type == CpuType::M68060 && std::env::var_os("VOLAMOS_LINE_BURST").is_some() {
-        mem.enable_fetch_stall(8192, 16, 4, 10.0);
+        // Measured on an A3000 with a TF4060: walks through 32 KB of code
+        // take 12 clocks for a line in sequence and about 32 for one that a
+        // jump reaches.
+        mem.enable_fetch_stall(8192, 16, 4, 12.0);
+        mem.set_fetch_jump_fill(32.0);
     }
 }
 
