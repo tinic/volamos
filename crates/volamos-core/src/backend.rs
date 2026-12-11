@@ -225,6 +225,11 @@ impl AddressBus for FlatMemory {
     /// See [`m68k::AddressBus::instruction_fetch_stall_cycles`]'s doc;
     /// backed by [`FlatMemory::fetch_stall_cycles`]. `0` unless
     /// [`FlatMemory::enable_fetch_stall`] installed a fill cost.
+    fn take_data_stall(&mut self) -> m68k::core::memory::DataStall {
+        let (wait, busy, bus) = self.take_line_stall();
+        m68k::core::memory::DataStall { wait, busy, bus }
+    }
+
     fn instruction_fetch_stall_cycles(&self) -> u32 {
         self.fetch_stall_cycles()
     }
@@ -316,7 +321,7 @@ fn misaligned_costs(cpu_type: CpuType) -> (MisalignedCost, MisalignedCost) {
         }
         // MC68060UM, 10.2. An estimate for FPU operands of several longwords:
         // each misaligned longword is charged, not the operand once.
-        CpuType::M68060 => (cost(None, 1), cost(None, 2)),
+        CpuType::M68060 => (cost(Some(4), 1), cost(Some(4), 2)),
         _ => Default::default(),
     }
 }

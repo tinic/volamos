@@ -469,6 +469,11 @@ struct MemTimingModel {
     /// eviction burst per line -- so it is already the cost of writing
     /// a line, which is what makes it the right number for both.
     write_clocks: f64,
+    /// Experimental: the order of a line fill, for the 68060.
+    burst: Option<[f64; 3]>,
+    line_wait: f64,
+    line_busy: f64,
+    line_bus: f64,
     /// Clocks charged but not yet handed to the cycle total, including
     /// the fractional part -- the measured costs are fractional (32.6,
     /// 9.2) and truncating each access to a whole clock would lose up
@@ -527,6 +532,13 @@ impl MemTimingModel {
             write_policy,
             read_line_clocks,
             write_clocks,
+            burst: std::env::var("VOLAMOS_LINE_BURST").ok().and_then(|v| {
+                let v: Vec<f64> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                v.try_into().ok()
+            }),
+            line_wait: 0.0,
+            line_busy: 0.0,
+            line_bus: 0.0,
             owed: 0.0,
             fills: 0,
             hits: 0,
@@ -556,20 +568,26 @@ impl MemTimingModel {
     /// charging a write for the victim's dirty data if it had any (a
     /// single 16-byte burst, as the hardware does). Returns the index
     /// it was placed at. Prefers an empty way.
-    fn fill(&mut self, line: u32) -> usize {
+    fn fill(&mut self, line: u32, addr: u32, write: bool) -> usize {
         let base = self.set_of(line) * self.ways;
         let victim = (base..base + self.ways)
             .find(|&index| self.lines[index].tag.is_none())
             .unwrap_or_else(|| base + self.replacement.select(self.ways));
 
-        if self.lines[victim].dirty {
+        let evicted = self.lines[victim].dirty;
+        let burst = self.note_burst(addr, line, write, evicted);
+        if evicted {
             // Copyback only: a write-through cache never holds dirty
             // data, so this cannot fire there.
             self.evictions += 1;
-            self.owed += self.write_clocks;
+            if !burst {
+                self.owed += self.write_clocks;
+            }
         }
         self.fills += 1;
-        self.owed += self.read_line_clocks;
+        if !burst {
+            self.owed += self.read_line_clocks;
+        }
         self.lines[victim] = CacheLine {
             tag: Some(line),
             dirty: false,
@@ -611,7 +629,7 @@ impl MemTimingModel {
             } else if self.find(line).is_some() {
                 self.hits += 1;
             } else {
-                self.fill(line);
+                self.fill(line, addr, false);
             }
         }
     }
@@ -637,7 +655,7 @@ impl MemTimingModel {
                 for line in lines {
                     let index = match self.find(line) {
                         Some(index) => index,
-                        None => self.fill(line),
+                        None => self.fill(line, addr, true),
                     };
                     self.lines[index].dirty = true;
                 }
@@ -647,7 +665,39 @@ impl MemTimingModel {
 
     /// Hands over the whole clocks accrued so far, keeping the
     /// fraction for the next call.
+    fn take_line_stall(&mut self) -> (u32, u32, u32) {
+        if self.line_wait == 0.0 && self.line_busy == 0.0 {
+            return (0, 0, 0);
+        }
+        let bus = self.line_busy + self.line_bus + self.owed;
+        self.owed = bus.fract();
+        let (wait, busy) = (self.line_wait, self.line_busy);
+        (self.line_wait, self.line_busy, self.line_bus) = (0.0, 0.0, 0.0);
+        (wait.round() as u32, busy.round() as u32, bus as u32)
+    }
+
+    /// Charge a line fill to the burst model, if there is one: first
+    /// longword, first longword and whole line of a fill which does not
+    /// start at the line.
+    fn note_burst(&mut self, addr: u32, line: u32, write: bool, evicted: bool) -> bool {
+        let Some([first, wrapped_first, wrapped]) = self.burst else {
+            return false;
+        };
+        let (wait, all) = if addr > line && addr & 12 != 0 {
+            (wrapped_first, wrapped)
+        } else {
+            (first, self.read_line_clocks)
+        };
+        self.line_wait += if write { all } else { wait };
+        self.line_busy += all;
+        self.line_bus += if evicted { self.write_clocks } else { 0.0 };
+        true
+    }
+
     fn take_whole_clocks(&mut self) -> u64 {
+        if self.burst.is_some() {
+            return 0;
+        }
         let whole = self.owed.floor();
         self.owed -= whole;
         whole.max(0.0) as u64
@@ -1539,6 +1589,13 @@ impl FlatMemory {
     /// for misaligned accesses since the last call, for
     /// `crate::backend`'s `run_via_cycles` to fold into the run's cycle
     /// total.
+    pub(crate) fn take_line_stall(&mut self) -> (u32, u32, u32) {
+        match &mut self.mem_timing {
+            Some(timing) => timing.take_line_stall(),
+            None => (0, 0, 0),
+        }
+    }
+
     pub(crate) fn take_mem_timing_clocks(&mut self) -> u64 {
         let misaligned = std::mem::take(&mut self.misaligned_clocks);
         match &mut self.mem_timing {
@@ -1604,12 +1661,12 @@ impl FlatMemory {
 
     /// See [`m68k::AddressBus::last_fetch_was_cached`].
     pub(crate) fn icache_last_fetch_was_cached(&self) -> bool {
-        self.icache_last_fetch_cached
+        self.fetch_fill_clocks > 0.0 || self.icache_last_fetch_cached
     }
 
     /// See [`m68k::AddressBus::instruction_fetches_were_cached`].
     pub(crate) fn icache_fetches_were_cached(&self) -> bool {
-        self.icache_fetches_cached_since_begin
+        self.fetch_fill_clocks > 0.0 || self.icache_fetches_cached_since_begin
     }
 }
 

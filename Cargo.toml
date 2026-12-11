@@ -27,3 +27,6 @@ codegen-units = 1
 # address).
 [profile.dev]
 debug = "line-tables-only"
+
+[patch.crates-io]
+m68k = { path = "../claudecode-m68k-timing" }

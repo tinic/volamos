@@ -2149,6 +2149,9 @@ fn enable_fetch_stall_for_cpu(
     ) {
         mem.enable_fetch_stall(4096, 16, 4, read_line_clocks);
     }
+    if cpu_type == CpuType::M68060 && std::env::var_os("VOLAMOS_LINE_BURST").is_some() {
+        mem.enable_fetch_stall(8192, 16, 4, 10.0);
+    }
 }
 
 /// `--cache`'s (issue #148) instruction-cache size in bytes for
